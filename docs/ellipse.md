@@ -225,3 +225,53 @@ hyperposterior stays close to its prior and the predictive is broad. On the
 quartic example with 10 training points, the 95.45% interval of Ellipse+PAC is
 several times wider than that of Ellipse+EB. From a few tens of units onwards,
 the two are comparable.
+
+## Multi-output models: one joint ellipsoid
+
+For a model with several outputs that share their features, $y = Kx$ with
+$K \in \mathbb{R}^{n_{\rm out}\times n_{\rm feat}}$, pass a target matrix:
+
+```python
+model = POPSEllipseRegression(rank=32).fit(X, Y)    # Y: (n_samples, n_out)
+K_draws = model.sample(1000)                         # (1000, n_out, n_feat)
+cov = model.predict_covariance(X_test)               # (n_test, n_out, n_out)
+```
+
+The posterior is uniform on **one** ellipsoid over $\theta = \mathrm{vec}(K)$
+(output-major, dimension $P = n_{\rm out} n_{\rm feat}$), not on a product of
+per-output ellipsoids. With $A(x) = I \otimes x^\top$ the output at $x$ is
+$A(x)\theta + a$, where $a$ is the output-offset vector with
+$\sum_j a_j^2/\delta_j^2 \le 1$. The pushforward is the
+$n_{\rm out}$-dimensional projection of a uniform ball of dimension
+$P_{\rm ball} = P + n_{\rm out}$:
+
+$$
+p(t) = \frac{C}{\sqrt{\det V}}\Big(1 - (t-m)^\top V^{-1}(t-m)\Big)^{k},
+\qquad V = A B A^\top + \mathrm{diag}(\delta^2),
+$$
+
+where $m = A\mu$ is the mean, $k = (P_{\rm ball} - n_{\rm out})/2$ and
+$C = \Gamma(P_{\rm ball}/2+1) / (\pi^{n_{\rm out}/2}\,\Gamma(k+1))$. With one
+output this is the projected ball above. The per-datum loss becomes
+
+$$
+\ell_i = \tfrac12\log\det V_i - \log C - k\,L_\rho\big(1 - r_i^\top V_i^{-1} r_i\big),
+$$
+
+where $r_i = y_i - A_i\mu$ is the residual vector. The barrier enforces the
+joint covering condition $r_i^\top V_i^{-1} r_i < 1$, which holds if and only
+if the ellipsoid meets the pointwise optimal set $\{K : K x_i = y_i\}$, i.e.
+contains a model that fits **all** outputs of point $i$ at once. The baseline
+$B_0$ is the covariance of the joint POPS hypercube of the stacked per-output
+corrections $\mathrm{vec}(\Delta_i)$. Draws move all rows of $K$ together, so
+multi-step predictions do not get the spurious cancellation of rows drawn
+independently.
+
+Joint fits support `regularization=None` only. `delta` may be a scalar or one
+positive radius per output (useful when the outputs have different scales).
+In the joint case `predict`, `predict_interval`, `predict_cdf` and the bounds
+are per-output marginals (shape `(n, n_out)`), `predict_logpdf` is the joint
+density, `predict_region_level(X, Y)` gives the probability of the smallest
+central joint region that contains `Y`, and `sample_predictions` has shape
+`(n_points, n_out, n_samples)`. Memory scales with
+$n_{\rm samples}\, n_{\rm out}\,(n_{\rm out} + \text{rank})$.

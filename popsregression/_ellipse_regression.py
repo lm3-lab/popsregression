@@ -52,6 +52,13 @@ from ._base import (
     clone_unfitted,
 )
 from ._ellipse import _EllipsoidPosterior
+from ._joint_ellipse import (
+    _JointEllipsoidPosterior,
+    _mahalanobis,
+    check_X_Y,
+    joint_ball_constants,
+    joint_region_level,
+)
 from ._optimize import lbfgs
 from ._projected_ball import (
     ball_constants,
@@ -62,6 +69,7 @@ from ._projected_ball import (
     jx_cdf,
     jx_cdf_pdf,
     jx_logpdf,
+    projected_ball_cdf,
     projected_ball_quantile,
 )
 
@@ -733,6 +741,26 @@ class POPSEllipseRegression(BaseEstimator):
     intervals, densities and parameter draws refer to that one parameter
     distribution (no observation noise term).
 
+    **Multi-output (joint) fits.** With a target matrix ``y`` of shape
+    ``(n_samples, n_targets)``, ``n_targets >= 2``, the model is ``y = K x``
+    with ``K`` of shape ``(n_targets, n_features)``, and the posterior is
+    uniform on **one** ellipsoid over ``vec(K)`` (output-major), not a
+    product of per-output ellipsoids. The pushforward at ``x`` is the
+    ``n_targets``-dimensional projection of the ball, with mean ``K_mu x``
+    and shape ``V(x) = A(x) B A(x)^T + diag(delta**2)``, ``A(x) = I (x)
+    x^T``. The barrier enforces the joint POPS covering condition ``r_i^T
+    V_i^{-1} r_i < 1`` (the ellipsoid meets ``{K : K x_i = y_i}``), and the
+    baseline is the covariance of the joint POPS hypercube of the stacked
+    per-output corrections ``vec(Delta_i)``. Draws move all rows of ``K``
+    together. Only ``regularization=None`` is available for joint fits;
+    ``delta`` may then also be one positive radius per output. Shapes in the
+    joint case: ``coef_`` ``(n_targets, n_features)``, ``predict``
+    ``(n, n_targets)``, :meth:`predict_covariance` ``(n, n_targets,
+    n_targets)``, :meth:`sample` ``(n_samples, n_targets, n_features (+1))``;
+    :meth:`predict_logpdf` is the joint density and :meth:`predict_cdf`,
+    :meth:`predict_interval` and the bounds are per-output marginals. See
+    :mod:`popsregression._joint_ellipse`.
+
     Parameters
     ----------
     regularization : {None, 'empirical-bayes', 'PAC'}, default=None
@@ -1110,8 +1138,10 @@ class POPSEllipseRegression(BaseEstimator):
         X : array-like of shape (n_samples, n_features)
             Training data.
 
-        y : array-like of shape (n_samples,)
-            Target values.
+        y : array-like of shape (n_samples,) or (n_samples, n_targets)
+            Target values. A matrix with ``n_targets >= 2`` columns fits one
+            joint ellipsoid over the coefficient matrix (see the class
+            docstring; ``regularization=None`` only).
 
         sample_weight : array-like of shape (n_samples,), default=None
             Per-datum weights of the empirical objective. Not supported by
@@ -1129,6 +1159,12 @@ class POPSEllipseRegression(BaseEstimator):
             Returns the instance itself.
         """
         self._validate()
+        target = np.asarray(y)
+        if target.ndim == 2 and target.shape[1] > 1:
+            return self._fit_joint(X, target, sample_weight)
+        self._joint = None
+        for name in ("n_targets_", "joint_engine_"):
+            self.__dict__.pop(name, None)
         X, y = check_X_y(X, y)
         self.n_features_in_ = X.shape[1]
         rng = check_random_state(0 if self.random_state is None else self.random_state)
@@ -1181,6 +1217,73 @@ class POPSEllipseRegression(BaseEstimator):
             draws = kernel.psi_hat[None, :]
             self.certificate_status_ = "none"
         self.components_ = [(1.0, kernel, draws)]
+
+    def _fit_joint(self, X, Y, sample_weight):
+        """Fit one joint ellipsoid over the coefficient matrix (multi-output)."""
+        if self.regularization is not None:
+            raise NotImplementedError(
+                "Multi-output (joint) fits support regularization=None only, "
+                f"got regularization={self.regularization!r}."
+            )
+        X, Y = check_X_Y(X, Y)
+        self.n_features_in_ = X.shape[1]
+        rng = check_random_state(0 if self.random_state is None else self.random_state)
+        weights = None
+        if sample_weight is not None:
+            weights = check_sample_weight(sample_weight, X.shape[0])
+        engine = _JointEllipsoidPosterior(
+            rank=self.rank,
+            delta=self.delta,
+            baseline=self.baseline,
+            rho_schedule=self.rho_schedule,
+            tol=self.tol,
+            max_iter=self.max_iter,
+            fit_intercept=self.fit_intercept,
+            prior_precision=self.prior_precision,
+            prior_kl=self.prior_kl,
+            weights=weights,
+            optimize_center=self.optimize_center,
+            random_state=int(rng.randint(2**31 - 1)),
+        )
+        pre, Xt = self._preprocess(X, Y)
+        engine.fit(Xt, Y)
+        self._joint = (engine, pre)
+        self.joint_engine_ = engine
+        self.n_targets_ = Y.shape[1]
+        self.n_iter_ = int(engine.n_iter_)
+        self.coverage_fraction_ = engine.coverage_fraction_
+        self.objective_ = engine.objective_
+        self.rank_ = engine.rank_
+        self.certificate_status_ = "none"
+        self.components_ = []
+        self._ball_dim = engine._ball_dim
+        self._n_coef = engine._n_dim
+        if pre is None:
+            self.coef_ = engine.coef_
+            self.intercept_ = engine.intercept_
+        self._fitted = True
+        return self
+
+    def _joint_pushforward(self, X):
+        """Joint pushforward means and shapes at ``X`` (multi-output fits)."""
+        engine, pre = self._joint
+        X = check_X(X, self.n_features_in_)
+        if pre is not None:
+            X = np.asarray(pre.transform(X), dtype=np.float64)
+        return engine.pushforward(X)
+
+    def _is_joint(self):
+        check_is_fitted(self, "_fitted")
+        return getattr(self, "_joint", None) is not None
+
+    def _joint_targets(self, X, y):
+        X = check_X(X, self.n_features_in_)
+        Y = np.asarray(y, dtype=float)
+        if Y.shape != (X.shape[0], self.n_targets_):
+            raise ValueError(
+                f"y must have shape ({X.shape[0]}, {self.n_targets_}), got {Y.shape}."
+            )
+        return X, Y
 
     def _pac_protocol(self):
         if self.y_bounds is None:
@@ -1545,7 +1648,24 @@ class POPSEllipseRegression(BaseEstimator):
 
         y_max, y_min : ndarray of shape (n_samples,)
             Only if ``return_bounds=True``.
+
+        For a multi-output fit every array has shape ``(n_samples,
+        n_targets)``; ``y_std`` and the bounds are those of the per-output
+        marginals (the joint support is the ellipsoid of
+        :meth:`predict_covariance`).
         """
+        if self._is_joint():
+            mean, V = self._joint_pushforward(X)
+            if not (return_std or return_bounds):
+                return mean
+            diag = np.diagonal(V, axis1=1, axis2=2)
+            result = [mean]
+            if return_std:
+                result.append(np.sqrt(diag / (self._ball_dim + 2.0)))
+            if return_bounds:
+                half = np.sqrt(diag)
+                result.extend([mean + half, mean - half])
+            return tuple(result)
         y_mean, y_std, y_max, y_min = self._blockwise(
             X, lambda w, m, h: _mixture_moments(w, m, h, self._ball_dim), n_out=4
         )
@@ -1562,15 +1682,34 @@ class POPSEllipseRegression(BaseEstimator):
         """Log density of the parameter-only predictive at ``y``.
 
         Equal to ``-inf`` where ``y`` is outside the support of every
-        pushforward component.
+        pushforward component. For a multi-output fit ``y`` has shape
+        ``(n_samples, n_targets)`` and this is the joint log density of the
+        whole output vector, shape ``(n_samples,)``.
         """
+        if self._is_joint():
+            X, Y = self._joint_targets(X, y)
+            mean, V = self._joint_pushforward(X)
+            m2, log_det = (np.asarray(a) for a in _mahalanobis(Y - mean, V))
+            k, log_c = joint_ball_constants(self._ball_dim, self.n_targets_)
+            inside = m2 < 1.0
+            logp = log_c - 0.5 * log_det + k * np.log(np.where(inside, 1.0 - m2, 1.0))
+            return np.where(inside, logp, -np.inf)
         k, log_c = self._ball_constants
         return self._blockwise(
             X, lambda w, m, h, y: _mixture_logpdf(w, m, h, y, k, log_c), y
         )
 
     def predict_cdf(self, X, y):
-        """Cumulative distribution function of the predictive at ``y``."""
+        """Cumulative distribution function of the predictive at ``y``.
+
+        For a multi-output fit ``y`` has shape ``(n_samples, n_targets)``
+        and the result is the marginal CDF of every output, same shape.
+        """
+        if self._is_joint():
+            X, Y = self._joint_targets(X, y)
+            mean, V = self._joint_pushforward(X)
+            half = np.sqrt(np.diagonal(V, axis1=1, axis2=2))
+            return projected_ball_cdf(Y - mean, half, self._ball_dim)
         return self._blockwise(
             X, lambda w, m, h, y: _mixture_cdf(w, m, h, y, self._cdf_table), y
         )
@@ -1605,10 +1744,18 @@ class POPSEllipseRegression(BaseEstimator):
         Returns
         -------
         lower, upper : ndarray of shape (n_samples,)
+            For a multi-output fit, shape ``(n_samples, n_targets)``: the
+            central intervals of the per-output marginals (closed form). A
+            joint region is given by :meth:`predict_region_level`.
         """
         if not 0.0 < level < 1.0:
             raise ValueError("level must lie in (0, 1).")
         tail = 0.5 * (1.0 - level)
+        if self._is_joint():
+            mean, V = self._joint_pushforward(X)
+            reach = projected_ball_quantile(1.0 - tail, self._ball_dim)
+            half = reach * np.sqrt(np.diagonal(V, axis1=1, axis2=2))
+            return mean - half, mean + half
         if sum(d.shape[0] for _, _, d in self.components_) == 1:
             reach = projected_ball_quantile(1.0 - tail, self._ball_dim)
             return self._blockwise(
@@ -1624,6 +1771,67 @@ class POPSEllipseRegression(BaseEstimator):
             )
 
         return tuple(self._blockwise(X, interval, n_out=2))
+
+    def predict_covariance(self, X, return_shape=False):
+        """Predictive covariance of the output vector (multi-output fits).
+
+        The pushforward at ``x`` is uniform-ball projected with shape
+        ``V(x) = A(x) B A(x)^T + diag(delta**2)``; its covariance is ``V /
+        (d + 2)`` with ``d`` the ball dimension, and its support is the
+        ellipsoid ``{t : (t - m)^T V^{-1} (t - m) <= 1}``.
+
+        Parameters
+        ----------
+        X : array-like of shape (n_samples, n_features)
+        return_shape : bool, default=False
+            Return the support shape ``V`` instead of the covariance.
+
+        Returns
+        -------
+        ndarray of shape (n_samples, n_targets, n_targets)
+        """
+        if not self._is_joint():
+            raise ValueError("predict_covariance requires a multi-output fit.")
+        _, V = self._joint_pushforward(X)
+        return V if return_shape else V / (self._ball_dim + 2.0)
+
+    def predict_region_level(self, X, y):
+        """Smallest central joint region of the predictive that contains ``y``.
+
+        Returns, per row, the predictive probability of the ellipsoid
+        ``{t : (t - m)^T V^{-1} (t - m) <= (y - m)^T V^{-1} (y - m)}``, so
+        ``y`` lies inside the joint ``level`` region iff the returned value
+        is ``<= level`` (1 outside the support). Under calibration these
+        values are uniform on ``[0, 1]``. Multi-output fits only.
+
+        Parameters
+        ----------
+        X : array-like of shape (n_samples, n_features)
+        y : array-like of shape (n_samples, n_targets)
+
+        Returns
+        -------
+        ndarray of shape (n_samples,)
+        """
+        if not self._is_joint():
+            raise ValueError("predict_region_level requires a multi-output fit.")
+        X, Y = self._joint_targets(X, y)
+        mean, V = self._joint_pushforward(X)
+        m2, _ = _mahalanobis(Y - mean, V)
+        return joint_region_level(np.asarray(m2), self._ball_dim, self.n_targets_)
+
+    def score(self, X, y):
+        """Coefficient of determination of the mean prediction.
+
+        For a multi-output fit, the uniform average over outputs.
+        """
+        if not self._is_joint():
+            return super().score(X, y)
+        X, Y = self._joint_targets(X, y)
+        residual = Y - self.predict(X)
+        total = np.sum((Y - Y.mean(axis=0)) ** 2, axis=0)
+        explained = 1.0 - np.sum(residual**2, axis=0) / np.where(total > 0, total, 1.0)
+        return float(np.where(total > 0, explained, 0.0).mean())
 
     def _assign_draws(self, n_samples, rng):
         """Fold and stored hyperparameter draw of each sample."""
@@ -1663,6 +1871,12 @@ class POPSEllipseRegression(BaseEstimator):
 
         offsets : ndarray of shape (n_samples,)
             Only if ``return_offset=True``.
+
+        For a multi-output fit the draws are coefficient matrices, shape
+        ``(n_samples, n_targets, n_features (+ 1))`` (intercepts as the last
+        column), and the offsets have shape ``(n_samples, n_targets)``: draw
+        ``s`` is the model ``x -> samples[s] @ x (+ intercept) + offsets[s]``,
+        all rows of ``K`` drawn together from the one joint ellipsoid.
         """
         check_is_fitted(self, "_fitted")
         if self.preprocessor is not None:
@@ -1671,6 +1885,9 @@ class POPSEllipseRegression(BaseEstimator):
                 "each fold live in its own feature space. Use "
                 "sample_predictions(X, n_samples)."
             )
+        if self._is_joint():
+            coef, offsets = self._joint[0].sample(n_samples, random_state)
+            return (coef, offsets) if return_offset else coef
         rng = check_random_state(random_state)
         out = np.empty((self._n_coef, n_samples))
         offsets = np.empty(n_samples)
@@ -1699,10 +1916,19 @@ class POPSEllipseRegression(BaseEstimator):
         Returns
         -------
         draws : ndarray of shape (n_points, n_samples)
+            For a multi-output fit, shape ``(n_points, n_targets,
+            n_samples)``.
         """
         check_is_fitted(self, "_fitted")
         X = check_X(X, self.n_features_in_)
         rng = check_random_state(random_state)
+        if self._is_joint():
+            engine, pre = self._joint
+            Xt = X if pre is None else np.asarray(pre.transform(X), dtype=np.float64)
+            _, Z = engine._whitened_design(Xt)
+            theta, offsets = engine.sample_whitened(n_samples, rng)
+            draws = np.einsum("nf,sjf->njs", Z, theta)
+            return draws + engine._y_offset[None, :, None] + offsets.T[None]
         out = np.empty((X.shape[0], n_samples))
         for idx, kernel, psi in self._assign_draws(n_samples, rng):
             out[:, idx] = kernel.sample_outputs(X, psi, rng)
